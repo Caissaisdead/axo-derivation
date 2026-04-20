@@ -1,0 +1,416 @@
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+
+const axios = require('axios');
+const { parse } = require('node-html-parser');
+const voidTagNames = ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr', 'frame', 'keygen', 'basefont', 'bgsound', 'command'];
+const blockTextElementNames = ['script', 'style', 'title', 'textarea', 'xmp', 'iframe', 'noembed', 'plaintext'];
+
+const url = process.argv[2];
+
+if (!url) {
+  console.log(JSON.stringify({
+    url: null,
+    maximum_depth: null,
+    average_depth: null,
+    element_count: null,
+    timestamp: new Date().toISOString(),
+    error: "No URL provided. Usage: node original-script.js <url>"
+  }));
+  process.exit(1);
+}
+
+function measureDepth(node) {
+  let maxDepth = 0;
+  let totalDepth = 0;
+  let elementCount = 0;
+  const headTagNames = new Set(['BASE', 'BASEFONT', 'BGSOUND', 'LINK', 'META', 'NOFRAMES', 'NOSCRIPT', 'SCRIPT', 'STYLE', 'TEMPLATE', 'TITLE']);
+
+  function countElement(depth) {
+    elementCount++;
+    totalDepth += depth;
+
+    if (depth > maxDepth) {
+      maxDepth = depth;
+    }
+  }
+
+  function hasAncestorTag(element, tagName) {
+    let ancestor = element.parentNode;
+
+    while (ancestor) {
+      if (ancestor.tagName === tagName) {
+        return true;
+      }
+
+      ancestor = ancestor.parentNode;
+    }
+
+    return false;
+  }
+
+  function findDocumentMode(nodes) {
+    const stack = [nodes];
+
+    while (stack.length > 0) {
+      const currentNodes = stack.pop();
+
+      for (const child of currentNodes) {
+        if (child.nodeType !== 1) {
+          continue;
+        }
+
+        if (child.tagName === 'HTML' || child.tagName === 'HEAD') {
+          stack.push(child.childNodes);
+          continue;
+        }
+
+        if (child.tagName === 'BODY') {
+          return 'body';
+        }
+
+        if (child.tagName === 'FRAMESET') {
+          return 'frameset';
+        }
+
+        if (headTagNames.has(child.tagName)) {
+          continue;
+        }
+
+        return 'body';
+      }
+    }
+
+    return null;
+  }
+
+  function traverseDocument(nodes, htmlDepth) {
+    const documentMode = findDocumentMode(nodes) || 'body';
+    countElement(htmlDepth);
+    countElement(htmlDepth + 1);
+
+    if (documentMode === 'body') {
+      countElement(htmlDepth + 1);
+    }
+
+    traverseDocumentNodes(nodes, htmlDepth, documentMode);
+  }
+
+  function traverseDocumentNodes(nodes, htmlDepth, documentMode) {
+    const queue = [{ nodes, bodyStarted: false }];
+
+    while (queue.length > 0) {
+      const { nodes: currentNodes, bodyStarted: initialBodyStarted } = queue.shift();
+      let bodyStarted = initialBodyStarted;
+
+      for (const child of currentNodes) {
+        if (child.nodeType !== 1) {
+          continue;
+        }
+
+        if (child.tagName === 'HTML' || child.tagName === 'HEAD') {
+          queue.push({ nodes: child.childNodes, bodyStarted });
+          continue;
+        }
+
+        if (child.tagName === 'BODY') {
+          if (documentMode === 'frameset') {
+            traverseIterative(child, htmlDepth + 1);
+          } else {
+            queue.push({ nodes: child.childNodes, bodyStarted: true });
+          }
+          continue;
+        }
+
+        if (documentMode === 'frameset') {
+          if (!bodyStarted && headTagNames.has(child.tagName)) {
+            if (child.tagName === 'NOSCRIPT' || child.tagName === 'NOFRAMES') {
+              countElement(htmlDepth + 2);
+            } else {
+              traverseIterative(child, htmlDepth + 2);
+            }
+            continue;
+          }
+
+          if (!bodyStarted && child.tagName === 'FRAMESET') {
+            bodyStarted = true;
+            traverseIterative(child, htmlDepth + 1);
+            continue;
+          }
+
+          bodyStarted = true;
+          traverseIterative(child, htmlDepth + 1);
+          continue;
+        }
+
+        if (!bodyStarted && headTagNames.has(child.tagName)) {
+          if (child.tagName === 'NOSCRIPT' || child.tagName === 'NOFRAMES') {
+            countElement(htmlDepth + 2);
+          } else {
+            traverseIterative(child, htmlDepth + 2);
+          }
+          continue;
+        }
+
+        bodyStarted = true;
+        traverseIterative(child, htmlDepth + 2);
+      }
+    }
+  }
+
+  function traverseIterative(startElement, startDepth) {
+    const stack = [{ element: startElement, depth: startDepth }];
+
+    while (stack.length > 0) {
+      const { element, depth } = stack.pop();
+
+      if (element.tagName === 'HTML' || element.tagName === 'HEAD' || element.tagName === 'BODY' || (element.tagName === 'FORM' && hasAncestorTag(element, 'FORM'))) {
+        for (let i = element.childNodes.length - 1; i >= 0; i--) {
+          const child = element.childNodes[i];
+          if (child.nodeType === 1) {
+            stack.push({ element: child, depth });
+          }
+        }
+        continue;
+      }
+
+      countElement(depth);
+
+      if (element.tagName === 'TEMPLATE' || element.tagName === 'NOFRAMES' || (element.tagName === 'NOSCRIPT' && element.parentNode && element.parentNode.tagName === 'HEAD')) {
+        continue;
+      }
+
+      if (element.tagName === 'TABLE') {
+        let inSyntheticColGroup = false;
+        let inSyntheticBody = false;
+        let inSyntheticRow = false;
+
+        for (const child of element.childNodes) {
+          if (child.nodeType !== 1) {
+            continue;
+          }
+
+          if (child.tagName === 'COL') {
+            if (!inSyntheticColGroup) {
+              countElement(depth + 1);
+              inSyntheticColGroup = true;
+            }
+
+            stack.push({ element: child, depth: depth + 2 });
+            inSyntheticBody = false;
+            inSyntheticRow = false;
+            continue;
+          }
+
+          inSyntheticColGroup = false;
+
+          if (child.tagName === 'TR') {
+            if (!inSyntheticBody) {
+              countElement(depth + 1);
+              inSyntheticBody = true;
+            }
+
+            inSyntheticRow = false;
+            stack.push({ element: child, depth: depth + 2 });
+            continue;
+          }
+
+          if (child.tagName === 'TD' || child.tagName === 'TH') {
+            if (!inSyntheticBody) {
+              countElement(depth + 1);
+              inSyntheticBody = true;
+            }
+
+            if (!inSyntheticRow) {
+              countElement(depth + 2);
+              inSyntheticRow = true;
+            }
+
+            stack.push({ element: child, depth: depth + 3 });
+            continue;
+          }
+
+          inSyntheticBody = false;
+          inSyntheticRow = false;
+          stack.push({ element: child, depth: depth + 1 });
+        }
+
+        continue;
+      }
+
+      if (element.tagName === 'TBODY' || element.tagName === 'THEAD' || element.tagName === 'TFOOT') {
+        let inSyntheticRow = false;
+
+        for (const child of element.childNodes) {
+          if (child.nodeType !== 1) {
+            continue;
+          }
+
+          if (child.tagName === 'TD' || child.tagName === 'TH') {
+            if (!inSyntheticRow) {
+              countElement(depth + 1);
+              inSyntheticRow = true;
+            }
+
+            stack.push({ element: child, depth: depth + 2 });
+            continue;
+          }
+
+          inSyntheticRow = false;
+          stack.push({ element: child, depth: depth + 1 });
+        }
+
+        continue;
+      }
+
+      for (let i = element.childNodes.length - 1; i >= 0; i--) {
+        const child = element.childNodes[i];
+        if (child.nodeType === 1) {
+          stack.push({ element: child, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  if (node.tagName === null || node.tagName === undefined) {
+    traverseDocument(node.childNodes, 0);
+  } else if (node.tagName === 'HTML') {
+    traverseDocument(node.childNodes, 0);
+  } else {
+    traverseIterative(node, 0);
+  }
+
+  return {
+    maximum_depth: maxDepth,
+    average_depth: elementCount > 0 ? parseFloat((totalDepth / elementCount).toFixed(1)) : 0,
+    element_count: elementCount
+  };
+}
+
+async function main() {
+  try {
+    const response = await axios.get(url, {
+      timeout: 30000,
+      maxContentLength: 50 * 1024 * 1024,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; AXO-Experiment/1.0)'
+      }
+    });
+
+    if (response.status === 204 || response.status === 205) {
+      console.log(JSON.stringify({
+        url: url,
+        maximum_depth: null,
+        average_depth: null,
+        element_count: null,
+        timestamp: new Date().toISOString(),
+        error: `HTTP ${response.status}: Response has no content to measure`
+      }));
+      return;
+    }
+
+    if (response.status === 206) {
+      console.log(JSON.stringify({
+        url: url,
+        maximum_depth: null,
+        average_depth: null,
+        element_count: null,
+        timestamp: new Date().toISOString(),
+        error: "HTTP 206: Partial content cannot be measured reliably"
+      }));
+      return;
+    }
+
+    const contentType = (response.headers['content-type'] || '').toLowerCase();
+
+    if (contentType && !contentType.includes('text/html') && !contentType.includes('text/xhtml') && !contentType.includes('application/xhtml')) {
+      console.log(JSON.stringify({
+        url: url,
+        maximum_depth: null,
+        average_depth: null,
+        element_count: null,
+        timestamp: new Date().toISOString(),
+        error: `Non-HTML content type: ${contentType.split(';')[0].trim()}`
+      }));
+      return;
+    }
+
+    if (response.data !== null && response.data !== undefined && typeof response.data !== 'string') {
+      console.log(JSON.stringify({
+        url: url,
+        maximum_depth: null,
+        average_depth: null,
+        element_count: null,
+        timestamp: new Date().toISOString(),
+        error: "Response body was auto-parsed as non-HTML (JSON or other structured content)"
+      }));
+      return;
+    }
+
+    const body = typeof response.data === 'string' ? response.data : String(response.data);
+
+    if (!contentType && body.length > 0) {
+      const trimmed = body.trimStart();
+      if (trimmed.length > 0 && trimmed[0] !== '<' && !trimmed.startsWith('<!')) {
+        console.log(JSON.stringify({
+          url: url,
+          maximum_depth: null,
+          average_depth: null,
+          element_count: null,
+          timestamp: new Date().toISOString(),
+          error: "Response does not appear to be HTML (no Content-Type header and content does not start with a tag)"
+        }));
+        return;
+      }
+    }
+
+    const root = parse(body, {
+      blockTextElements: Object.fromEntries(blockTextElementNames.map((name) => [name, true])),
+      voidTag: {
+        tags: voidTagNames
+      },
+      fixNestedATags: true,
+      closeAllByClosing: true,
+      parseNoneClosedTags: true
+    });
+    const result = measureDepth(root);
+
+    console.log(JSON.stringify({
+      url: url,
+      maximum_depth: result.maximum_depth,
+      average_depth: result.average_depth,
+      element_count: result.element_count,
+      timestamp: new Date().toISOString(),
+      error: null
+    }));
+  } catch (err) {
+    let errorMessage = "Unknown error occurred";
+
+    if (err.code === 'ECONNREFUSED') {
+      errorMessage = "Connection refused by the server";
+    } else if (err.code === 'ENOTFOUND') {
+      errorMessage = "Domain not found - DNS lookup failed";
+    } else if (err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED') {
+      errorMessage = "Request timed out after 30 seconds";
+    } else if (err.response) {
+      const statusText = typeof err.response.statusText === 'string' ? err.response.statusText.trim() : '';
+      errorMessage = statusText
+        ? `HTTP ${err.response.status}: ${statusText}`
+        : `HTTP ${err.response.status}: Server returned an error`;
+    } else if (err.code === 'ERR_BAD_RESPONSE' && err.message && err.message.toLowerCase().includes('maxcontentlength')) {
+      errorMessage = `Response exceeded maximum size (50 MB)`;
+    } else if (err.message) {
+      errorMessage = err.message;
+    }
+
+    console.log(JSON.stringify({
+      url: url,
+      maximum_depth: null,
+      average_depth: null,
+      element_count: null,
+      timestamp: new Date().toISOString(),
+      error: errorMessage
+    }));
+  }
+}
+
+main();
